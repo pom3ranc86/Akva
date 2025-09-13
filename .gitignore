@@ -1,0 +1,14 @@
+# Soubory a složky specifické pro VSCode
+.vscode/
+.history/
+
+# Soubory a složky specifické pro PlatformIO
+# Tyto soubory se generují při buildu a neměly by být ve verzovacím systému
+.pio/
+.pvs/
+
+# Další zkompilované soubory a artefakty
+*.bin
+*.elf
+*.hex
+firmware.bin
