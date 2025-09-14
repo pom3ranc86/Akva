@@ -18,6 +18,7 @@
 
 // Nastavte na 0 pro vytvoreni "release" verze bez serioveho vypisu, coz zmensuje velikost kodu.
 constexpr bool DEBUG_ENABLED = false;
+constexpr const char* FIRMWARE_VERSION = "1.2.0";
 
 #if DEBUG_ENABLED
 #define DEBUG_PRINT(...) Serial.print(__VA_ARGS__)
@@ -36,6 +37,10 @@ constexpr int daylightOffset_sec = 3600;
 
 // Timeout pro Watchdog v sekundach
 constexpr int WDT_TIMEOUT = 10;
+
+// Interval pro kontrolu WiFi pripojeni
+constexpr unsigned long WIFI_CHECK_INTERVAL = 30000; // 30 sekund
+unsigned long lastWifiCheckTime = 0;
 
 // --- Konfigurace specificka pro hardware ---
 #if CONFIG_IDF_TARGET_ESP32S3 // Cílem je Heltec WiFi LoRa 32 V3
@@ -175,7 +180,11 @@ void updateDisplay() {
     
     char line_buffer[48];
 
-    snprintf(line_buffer, sizeof(line_buffer), "IP: %s", WiFi.localIP().toString().c_str());
+    if (WiFi.status() == WL_CONNECTED) {
+        snprintf(line_buffer, sizeof(line_buffer), "IP: %s", WiFi.localIP().toString().c_str());
+    } else {
+        snprintf(line_buffer, sizeof(line_buffer), "WiFi odpojeno...");
+    }
     display.drawStr(0, 12, line_buffer);
 
     for (int i = 0; i < NUM_DEVICES; i++) {
@@ -246,15 +255,16 @@ String getStatusJSON() {
 void sendDeviceCardHtml(int deviceIndex) {
     Device &d = devices[deviceIndex];
     bool isDeviceOn = (digitalRead(d.pin) == static_cast<int>(DeviceState::ON));
-
-    constexpr size_t HTML_CARD_BUFFER_SIZE = 300;
-    char buffer[HTML_CARD_BUFFER_SIZE];
+    
+    char buffer[200];
 
     server.sendContent(F("<div class='card'>"));
     snprintf(buffer, sizeof(buffer), "<h2>%s</h2>", d.name);
     server.sendContent(buffer);
 
-    snprintf(buffer, sizeof(buffer), "<p>Stav: <b id='state-text-%d' class='%s'>%s</b> | Režim: <b id='mode-text-%d'>%s</b></p>",
+    // New control row with toggle switch
+    server.sendContent(F("<div class='control-row'><div>"));
+    snprintf(buffer, sizeof(buffer), "Stav: <b id='state-text-%d' class='status-text %s'>%s</b><br>Režim: <b id='mode-text-%d'>%s</b>",
         deviceIndex,
         isDeviceOn ? "status-on" : "status-off",
         isDeviceOn ? "ZAPNUTO" : "VYPNUTO",
@@ -262,20 +272,29 @@ void sendDeviceCardHtml(int deviceIndex) {
         d.manualOverride ? "Manuální" : "Automatický"
     );
     server.sendContent(buffer);
+    server.sendContent(F("</div>"));
 
-    snprintf(buffer, sizeof(buffer), "<p><a href='/set?device=%d&state=on'><button>Zapnout</button></a> <a href='/set?device=%d&state=off'><button>Vypnout</button></a> <a href='/set?device=%d&mode=auto'><button>Auto</button></a></p>", deviceIndex, deviceIndex, deviceIndex);
+    snprintf(buffer, sizeof(buffer), "<label class='toggle-switch'><input type='checkbox' id='toggle-%d' %s onchange='toggleDevice(%d)'><span class='slider'></span></label>",
+        deviceIndex,
+        isDeviceOn ? "checked" : "",
+        deviceIndex
+    );
     server.sendContent(buffer);
+    server.sendContent(F("</div>")); // close control-row
 
+    snprintf(buffer, sizeof(buffer), "<p class='center-btn'><button onclick='setDeviceMode(%d, \"auto\")'>Nastavit Auto</button></p>", deviceIndex);
+    server.sendContent(buffer);
+    
     snprintf(buffer, sizeof(buffer), "<form method='post' action='/settimes'><input type='hidden' name='device' value='%d'>", deviceIndex);
     server.sendContent(buffer);
     
     snprintf(buffer, sizeof(buffer), "<p>Zapnutí: <input type='number' name='on_h' min='0' max='23' value='%d'> : <input type='number' name='on_m' min='0' max='59' value='%d'></p>", d.onHour, d.onMinute);
     server.sendContent(buffer);
-
+    
     snprintf(buffer, sizeof(buffer), "<p>Vypnutí: <input type='number' name='off_h' min='0' max='23' value='%d'> : <input type='number' name='off_m' min='0' max='59' value='%d'></p>", d.offHour, d.offMinute);
     server.sendContent(buffer);
-
-    server.sendContent(F("<p><input type='submit' value='Uložit čas'></p></form></div>"));
+    
+    server.sendContent(F("<p class='center-btn'><input type='submit' value='Uložit čas'></p></form></div>"));
 }
 
 // Funkce pro vytvoreni hlavni webove stranky
@@ -283,22 +302,41 @@ void createWebPage() {
     // Odeslani stranky po castech pro usporu pameti a velikosti kodu
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "text/html", ""); // Odesle hlavicku
-    server.sendContent(F("<!DOCTYPE html><html><head><title>Akváriuuum</title><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'>"));
+    server.sendContent(F("<!DOCTYPE html><html><head><title>Akváriuuum</title><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'><link href='https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;700&display=swap' rel='stylesheet'>"));
     server.sendContent(F("<style>"
-        "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background-color:#222;color:#eee;max-width:500px;margin:0 auto;padding:15px;}"
-        "h1,h2{text-align:center;color:#00bcd4;font-weight:normal;}"
-        "h1{margin-top:0;margin-bottom:20px;}"
-        "button,input[type=submit]{background-color:#008C9E;color:#fff;border:none;padding:10px 15px;border-radius:4px;cursor:pointer;font-size:1em;}"
-        "input[type=submit]{background-color:#4CAF50;}"
-        "button:hover,input[type=submit]:hover{opacity:0.8;}"
-        "input[type=number]{width:45px;padding:5px;background-color:#444;color:#eee;border:1px solid #666;border-radius:4px;text-align:center;}"
-        ".card{background-color:#333;padding:15px;margin-bottom:15px;border-radius:8px;text-align:center;}"
-        ".info-bar p{display:flex;justify-content:space-between;margin:0;}"
-        ".status-on{color:#4CAF50;}"
-        ".status-off{color:#f44336;}"
-        ".footer{text-align:center;margin-top:2em;color:#888;}"
-        "a{color:#00bcd4;text-decoration:none;}"
-        "p{line-height:1.5;}"
+        "body{font-family:'Roboto',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background-color:#f4f7f6;color:#333;max-width:500px;margin:0 auto;padding:15px;}"
+        "h1,h2{text-align:center;color:#00796b;font-weight:300;}h1{font-weight:400;margin-top:0;margin-bottom:20px;}"
+        ".card{background-color:#fff;padding:20px;margin-bottom:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);text-align:left;}"
+        ".card h2{margin-top:0;margin-bottom:15px;font-size:1.5em;font-weight:400;border-bottom:1px solid #eee;padding-bottom:10px;text-align:center;}"
+        ".info-bar p{display:flex;justify-content:space-between;margin:0;font-size:0.9em;color:#555;}"
+        "button,input[type=submit]{background-color:#00796b;color:#fff;border:none;padding:12px 20px;border-radius:8px;cursor:pointer;font-size:1em;transition:background-color .2s ease;font-weight:400;}"
+        "button:hover,input[type=submit]:hover{background-color:#004d40;}"
+        "input[type=submit]{background-color:#43a047;} input[type=submit]:hover{background-color:#2e7d32;}"
+        "input[type=number]{width:50px;padding:8px;background-color:#f4f7f6;color:#333;border:1px solid #ddd;border-radius:6px;text-align:center;font-size:1em;}"
+        ".control-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;}"
+        ".toggle-switch{position:relative;display:inline-block;width:60px;height:34px;}"
+        ".toggle-switch input{opacity:0;width:0;height:0;}"
+        ".slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background-color:#ccc;transition:.4s;border-radius:34px;}"
+        ".slider:before{position:absolute;content:'';height:26px;width:26px;left:4px;bottom:4px;background-color:white;transition:.4s;border-radius:50%;}"
+        "input:checked+.slider{background-color:#43a047;} input:checked+.slider:before{transform:translateX(26px);}"
+        ".status-text{font-weight:bold;} .status-on{color:#43a047;} .status-off{color:#d32f2f;}"
+        ".footer{text-align:center;margin-top:2em;color:#888;} .footer a{color:#00796b;}"
+        ".footer .button-group{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-bottom:10px;}"
+        ".center-btn{display:flex;justify-content:center;}"
+        ".footer-info{font-size:0.8em;color:#999;margin-top:15px;}"
+        "body.dark-mode{background-color:#222;color:#eee;}"
+        "body.dark-mode .card{background-color:#333;color:#eee;box-shadow:0 4px 12px rgba(0,0,0,0.2);}"
+        "body.dark-mode h1,body.dark-mode h2{color:#00bcd4;}"
+        "body.dark-mode .card h2{border-bottom-color:#444;}"
+        "body.dark-mode .info-bar p{color:#ccc;}"
+        "body.dark-mode button,body.dark-mode input[type=submit]{background-color:#008C9E;color:#fff;} body.dark-mode button:hover,body.dark-mode input[type=submit]:hover{background-color:#006064;}"
+        "body.dark-mode input[type=submit]{background-color:#4CAF50;} body.dark-mode input[type=submit]:hover{background-color:#388E3C;}"
+        "body.dark-mode input[type=number]{background-color:#444;color:#eee;border-color:#666;}"
+        "body.dark-mode .slider{background-color:#555;}"
+        "body.dark-mode input:checked+.slider{background-color:#4CAF50;}"
+        "body.dark-mode .status-on{color:#81c784;} body.dark-mode .status-off{color:#e57373;}"
+        "body.dark-mode .footer a{color:#00bcd4;}"
+        "body.dark-mode .footer-info{color:#777;}"
         "</style></head><body>"));
     
     char top_bar_buffer[128];
@@ -323,31 +361,70 @@ void createWebPage() {
     for (int i = 0; i < NUM_DEVICES; i++) {
         sendDeviceCardHtml(i);
     }
-    // Paticka
-    server.sendContent(F("<div class='footer'><h2>Ovládání desky</h2><p><a href='/restart'><button>Restart</button></a> <a href='/update'><button>Aktualizace</button></a></p><p><a href='/log/battery.csv' download><button>Stáhnout log</button></a> <a href='/log/clear' onclick='return confirm(\"Opravdu smazat log baterie?\")'><button>Smazat log</button></a></p></div>"));
+
+    // Paticka s novou strukturou
+    server.sendContent(F("<div class='footer'><h2>Ovládání desky</h2><div class='button-group'><a href='/settings'><button>Nastavení</button></a></div><button id='theme-toggle' style='margin-top:10px;'>Přepnout vzhled</button>"));
+
+    // Informace o verzi a dobe behu
+    unsigned long seconds = millis() / 1000;
+    int days = seconds / (24 * 3600);
+    seconds %= (24 * 3600);
+    int hours = seconds / 3600;
+    seconds %= 3600;
+    int minutes = seconds / 60;
+    char footer_info_buffer[100];
+    snprintf(footer_info_buffer, sizeof(footer_info_buffer), "<p class='footer-info'>Verze: %s | Doba běhu: %d d, %d h, %d m</p>", FIRMWARE_VERSION, days, hours, minutes);
+    server.sendContent(footer_info_buffer);
+    server.sendContent(F("</div>")); // Konec .footer
 
     // JavaScript pro automatickou aktualizaci
-    server.sendContent(F("<script>"
-        "function updateStatus(){"
-            "fetch('/status').then(r=>r.json()).then(d=>{"
-                "document.getElementById('datetime').textContent=d.datetime_date + ' ' + d.datetime_time;"
-                "const bat = document.getElementById('battery'); if(bat){ bat.textContent = 'Baterie: ' + d.battery.toFixed(2) + 'V';}"
-                "d.devices.forEach((dev,i)=>{"
-                    "const s=document.getElementById('state-text-'+i);"
-                    "const m=document.getElementById('mode-text-'+i);"
-                    "if(s&&m){"
-                        "const isOn=dev.state===0;"
-                        "s.textContent=isOn?'ZAPNUTO':'VYPNUTO';"
-                        "s.className=isOn?'status-on':'status-off';"
-                        "m.textContent=dev.manual?'Manuální':'Automatický';"
-                    "}"
-                "});"
-            "}).catch(e=>console.error('Chyba aktualizace:',e));"
-        "}"
-        "setInterval(updateStatus,5000);"
-    "</script></body></html>"));
+    server.sendContent(F("<script>"));
+    // --- Theme ---
+    server.sendContent(F("const themeToggleBtn=document.getElementById('theme-toggle');const bodyEl=document.body;"));
+    server.sendContent(F("function setTheme(theme){if(theme==='dark'){bodyEl.classList.add('dark-mode');themeToggleBtn.textContent='Světlý režim';}else{bodyEl.classList.remove('dark-mode');themeToggleBtn.textContent='Tmavý režim';}}"));
+    server.sendContent(F("themeToggleBtn.addEventListener('click',()=>{const newTheme=bodyEl.classList.contains('dark-mode')?'light':'dark';localStorage.setItem('theme',newTheme);setTheme(newTheme);});"));
+    // --- Status & Controls ---
+    server.sendContent(F("function updateStatus(){fetch('/status').then(r=>r.json()).then(d=>{document.getElementById('datetime').textContent=d.datetime_date+' '+d.datetime_time;const bat=document.getElementById('battery');if(bat&&d.battery!==undefined)bat.textContent='Baterie: '+d.battery.toFixed(2)+'V';"));
+    server.sendContent(F("d.devices.forEach((dev,i)=>{const s=document.getElementById('state-text-'+i),m=document.getElementById('mode-text-'+i),t=document.getElementById('toggle-'+i);if(s&&m&&t){const isOn=dev.state===0;s.textContent=isOn?'ZAPNUTO':'VYPNUTO';s.className=isOn?'status-text status-on':'status-text status-off';m.textContent=dev.manual?'Manuální':'Automatický';const oldOnChange=t.onchange;t.onchange=null;t.checked=isOn;t.onchange=oldOnChange;}});"));
+    server.sendContent(F("}).catch(e=>console.error('Chyba aktualizace:',e));}"));
+    server.sendContent(F("function toggleDevice(idx){const state=document.getElementById('toggle-'+idx).checked?'on':'off';fetch(`/set?device=${idx}&state=${state}`).then(r=>{if(r.ok)setTimeout(updateStatus,500);});}"));
+    server.sendContent(F("function setDeviceMode(idx,mode){fetch(`/set?device=${idx}&mode=${mode}`).then(r=>{if(r.ok)setTimeout(updateStatus,500);});}"));
+    // --- Init ---
+    server.sendContent(F("document.addEventListener('DOMContentLoaded',()=>{const saved=localStorage.getItem('theme');setTheme(saved||'light');});"));
+    server.sendContent(F("setInterval(updateStatus,5000);"));
+    server.sendContent(F("</script></body></html>"));
     
     server.sendContent(""); // Ukonceni prenosu
+}
+
+// Funkce pro vytvoreni stranky s nastavenim
+void createSettingsPage() {
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/html", "");
+    server.sendContent(F("<!DOCTYPE html><html><head><title>Nastavení</title><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'><link href='https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;700&display=swap' rel='stylesheet'>"));
+    // Zkopirovany styl z createWebPage()
+    server.sendContent(F("<style>"
+        "body{font-family:'Roboto',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background-color:#f4f7f6;color:#333;max-width:500px;margin:0 auto;padding:15px;}"
+        "h1,h2{text-align:center;color:#00796b;font-weight:300;}h1{font-weight:400;margin-top:0;margin-bottom:20px;}"
+        ".card{background-color:#fff;padding:20px;margin-bottom:20px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.08);text-align:left;}"
+        ".card h2{margin-top:0;margin-bottom:15px;font-size:1.5em;font-weight:400;border-bottom:1px solid #eee;padding-bottom:10px;text-align:center;}"
+        "button{background-color:#00796b;color:#fff;border:none;padding:12px 20px;border-radius:8px;cursor:pointer;font-size:1em;transition:background-color .2s ease;font-weight:400;}"
+        "button:hover{opacity:0.8;}"
+        ".footer{text-align:center;margin-top:2em;color:#888;} .footer a{color:#00796b;}"
+        ".button-group{display:flex;flex-direction:column;gap:10px;align-items:stretch;margin-bottom:10px;}"
+        ".button-group a button{width:100%;box-sizing:border-box;}"
+        "body.dark-mode{background-color:#222;color:#eee;} body.dark-mode .card{background-color:#333;} body.dark-mode h1,body.dark-mode h2{color:#00bcd4;} body.dark-mode .card h2{border-bottom-color:#444;}"
+        "body.dark-mode button{background-color:#008C9E;} body.dark-mode button:hover{background-color:#006064;} body.dark-mode .footer a{color:#00bcd4;}"
+        "</style></head><body>"));
+    
+    server.sendContent(F("<h1>Nastavení</h1>"));
+    server.sendContent(F("<div class='card'><h2>Správa zařízení</h2><div class='button-group'><a href='/restart'><button>Restartovat zařízení</button></a><a href='/update'><button>Aktualizace firmwaru</button></a></div></div>"));
+    server.sendContent(F("<div class='card'><h2>Správa logu</h2><div class='button-group'><a href='/log/battery.csv' download><button>Stáhnout log</button></a><a href='/log/clear' onclick='return confirm(\"Opravdu smazat log baterie?\")'><button>Smazat log</button></a></div></div>"));
+    server.sendContent(F("<div class='footer'><a href='/'><button>Zpět na hlavní stránku</button></a></div>"));
+
+    // Skript pro prepinani vzhledu
+    server.sendContent(F("<script>document.addEventListener('DOMContentLoaded',()=>{const e=localStorage.getItem('theme')||'light';'dark'===e?document.body.classList.add('dark-mode'):document.body.classList.remove('dark-mode')});</script></body></html>"));
+    server.sendContent("");
 }
 
 // Funkce pro kontrolu casoveho planu (spolecna pro oba mody)
@@ -407,10 +484,11 @@ void readBatteryVoltage() {
 }
 #endif
 
-// Funkce pro logovani napeti baterie do souboru s automatickou rotaci
+// Funkce pro logovani napeti baterie do souboru s efektivni rotaci podle velikosti
 void logBatteryVoltage() {
     #if CONFIG_IDF_TARGET_ESP32S3
-    constexpr int MAX_LOG_RECORDS = 1000;
+    // Jeden zaznam ma cca 25 bytu. 50KB / 25B = ~2000 zaznamu.
+    constexpr size_t MAX_LOG_SIZE = 50 * 1024; // 50 kB
     const char* tempLogFile = "/battery_log.tmp";
 
     char timestamp[20];
@@ -418,45 +496,43 @@ void logBatteryVoltage() {
         return; // Nemame cas, nelze logovat
     }
 
-    // Spocitame pocet radku v soucasnem logu
-    int lineCount = 0;
+    // Zkontrolujeme velikost souboru a pripadne provedeme rotaci.
     File file = LittleFS.open(batteryLogFile, "r");
-    if (file) {
-        while (file.available()) {
-            if (file.read() == '\n') {
-                lineCount++;
-            }
-        }
-        file.close();
-    }
-
-    // Pokud je log plny, provedeme rotaci (odstranime nejstarsi zaznam)
-    if (lineCount >= MAX_LOG_RECORDS) {
-        DEBUG_PRINTF("Log dosahl limitu %d zaznamu. Provadim rotaci...\n", MAX_LOG_RECORDS);
-        File oldLog = LittleFS.open(batteryLogFile, "r");
+    if (file && file.size() > MAX_LOG_SIZE) {
+        DEBUG_PRINTF("Log dosahl limitu velikosti (%u > %u). Provadim rotaci...\n", file.size(), MAX_LOG_SIZE);
+        
         File newLog = LittleFS.open(tempLogFile, "w");
+        if (newLog) {
+            // Preskocime prvni radek (nejstarsi zaznam)
+            while(file.available() && file.read() != '\n'); 
+            
+            // Zkopirujeme zbytek souboru pomoci bufferu pro vyssi vykon
+            uint8_t copy_buffer[256];
+            while(file.available()){
+                size_t bytes_read = file.read(copy_buffer, sizeof(copy_buffer));
+                newLog.write(copy_buffer, bytes_read);
+            }
+            newLog.close();
+            file.close(); // Zavreme stary log
 
-        if (!oldLog || !newLog) {
-            DEBUG_PRINTLN("Chyba pri otvirani souboru pro rotaci logu.");
-            if(oldLog) oldLog.close();
-            if(newLog) newLog.close();
-            return;
+            // Nahradime stary log novym
+            LittleFS.remove(batteryLogFile);
+            LittleFS.rename(tempLogFile, batteryLogFile);
+        } else {
+            DEBUG_PRINTLN("Chyba pri vytvareni docasneho logu pro rotaci.");
+            file.close();
         }
-
-        while(oldLog.available() && oldLog.read() != '\n'); // Preskocime prvni radek
-        while(oldLog.available()) newLog.write(oldLog.read()); // Zkopirujeme zbytek
-        oldLog.close();
-        newLog.close();
-
-        LittleFS.remove(batteryLogFile);
-        LittleFS.rename(tempLogFile, batteryLogFile);
+    } else if (file) {
+        file.close(); // Jen jsme kontrolovali, zavreme.
     }
 
-    file = LittleFS.open(batteryLogFile, "a"); // Pridame novy zaznam
+    // Nyni pridame novy zaznam.
+    file = LittleFS.open(batteryLogFile, "a");
     if (!file) { DEBUG_PRINTLN("Nepodarilo se otevrit soubor pro logovani!"); return; }
     file.printf("%s,%.2f\n", timestamp, batteryVoltage);
+    size_t currentSize = file.size();
     file.close();
-    DEBUG_PRINTF("Zapsano do logu (%d/%d): %s, %.2fV\n", lineCount < MAX_LOG_RECORDS ? lineCount + 1 : MAX_LOG_RECORDS, MAX_LOG_RECORDS, timestamp, batteryVoltage);
+    DEBUG_PRINTF("Zapsano do logu. Nova velikost: %u B. Zaznam: %s, %.2fV\n", currentSize, timestamp, batteryVoltage);
     #endif
 }
 
@@ -488,7 +564,7 @@ void setup() {
         devices[i].load(preferences);
     }
 
-    setCpuFrequencyMhz(80);
+    // setCpuFrequencyMhz(80); // Odstraneno omezeni frekvence CPU
 
     // Inicializace souboroveho systemu LittleFS (parametr 'true' zformatuje FS, pokud neexistuje)
     if(!LittleFS.begin(true)){
@@ -588,10 +664,14 @@ void setup() {
     logBatteryVoltage();  // A hned ho zalogujeme
     #endif
 
-    turnDisplayOn(); 
+    turnDisplayOn();
 
     server.on("/", HTTP_GET, []() {
       createWebPage();
+    });
+
+    server.on("/settings", HTTP_GET, []() {
+        createSettingsPage();
     });
 
     // JSON endpoint pro ziskani aktualniho stavu
@@ -738,6 +818,16 @@ void loop() {
     esp_task_wdt_reset();
     #endif
 
+    // Pravidelna kontrola a pripadne znovupripojeni k WiFi
+    if (millis() - lastWifiCheckTime > WIFI_CHECK_INTERVAL) {
+        lastWifiCheckTime = millis();
+        if (WiFi.status() != WL_CONNECTED) {
+            DEBUG_PRINTLN("Ztrata WiFi pripojeni. Pokus o znovupripojeni...");
+            // Tato funkce je neblokujici a pokusi se pripojit na pozadi
+            WiFi.reconnect();
+        }
+    }
+
     server.handleClient();
     #if CONFIG_IDF_TARGET_ESP32S3
     if (millis() - lastBatteryReadTime > batteryReadInterval) {
@@ -790,16 +880,18 @@ void loop() {
                 DEBUG_PRINTLN("Tlacitko uvolneno.");
                 // Pokud byl detekován a označen dlouhý stisk, provedeme reset
                 if (longPressHandled) {
-                    DEBUG_PRINTLN("Dlouhý stisk potvrzen uvolněním. Resetuji WiFi a restartuji...");
+                    DEBUG_PRINTLN("Dlouhý stisk potvrzen uvolněním. Resetuji WiFi, heslo a restartuji...");
                     #if CONFIG_IDF_TARGET_ESP32S3
                     display.setPowerSave(0);
                     display.clearBuffer();
                     display.setFont(u8g2_font_luRS10_tf);
-                    display.drawStr(0, 25, "Resetuji WiFi..."); // Zobrazíme zprávu o akci
-                    display.drawStr(0, 45, "Restartuji..."); //
+                    display.drawStr(0, 25, "Resetuji WiFi");
+                    display.drawStr(0, 45, "a heslo...");
                     display.sendBuffer();
                     #endif
                     wm.resetSettings();
+                    // Smazani ulozeneho hesla, pokud by tam z predchozi verze zustalo
+                    preferences.remove("www_pass");
                     delay(1000);
                     ESP.restart();
                 } else {
